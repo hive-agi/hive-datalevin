@@ -1,8 +1,8 @@
 {:paths ["src"]
- :deps {org.clojure/clojure {:mvn/version "1.12.6"}
+ :deps {org.clojure/clojure {:mvn/version "1.12.8"}
 
         ;; datalevin — LMDB-backed Datalog store (published, no fork).
-        datalevin/datalevin {:mvn/version "1.2.7"}
+        datalevin/datalevin {:mvn/version "1.2.13"}
 
         ;; hive-spi — IKGStore / IConnInit protocol contracts (pure leaf).
         io.github.hive-agi/hive-spi {:mvn/version "1.6.2"}
