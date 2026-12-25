@@ -11,7 +11,8 @@
             [datalevin.interface :as dtlv-i]
             [clojure.java.io :as io]
             [taoensso.timbre :as log]
-            [hive-datalevin.kg.map-size :as map-size])
+            [hive-datalevin.kg.map-size :as map-size]
+            [hive-datalevin.kg.platform-thread :as platform])
   (:import [datalevin.db DB]))
 ;; SPDX-License-Identifier: MIT
 
@@ -156,6 +157,9 @@
       (rescue nil (dtlv-db/remove-cache st)))
     nil))
 
+;; Every method that can begin an LMDB write transaction runs as a whole through
+;; `platform/call`, so a virtual caller holds no monitor while it waits and one
+;; platform thread takes conn-init's monitor, opens and pins.
 (defrecord DatalevinStore [conn-init db-path base-schema extra-schema
                            value-type-map recovery-policy cache-limit
                            conn-opts]
@@ -168,36 +172,46 @@
     ;; through close-conn! before it is dropped, then reopened; a dead conn is
     ;; never returned. Release+drop happens only while the cached conn is still
     ;; the stale one, so a racing caller never drops a freshly reopened conn.
-    (let [conn (ci/open-once! conn-init #(open-conn! this))]
-      (if (and conn (rescue false (dtlv/closed? conn)))
-        (do (log/warn "Datalevin conn found closed, releasing and reopening"
-                      {:path db-path})
-            (locking conn-init
-              (when (identical? conn (ci/snapshot conn-init))
-                (close-conn! conn)
-                (ci/clear! conn-init)))
-            (ci/open-once! conn-init #(open-conn! this)))
-        conn)))
+    ;; A live cached conn is returned on the calling thread.
+    (let [cached (ci/snapshot conn-init)]
+      (if (and cached (not (rescue false (dtlv/closed? cached))))
+        cached
+        (platform/call
+         (fn []
+           (let [conn (ci/open-once! conn-init #(open-conn! this))]
+             (if (and conn (rescue false (dtlv/closed? conn)))
+               (do (log/warn "Datalevin conn found closed, releasing and reopening"
+                             {:path db-path})
+                   (locking conn-init
+                     (when (identical? conn (ci/snapshot conn-init))
+                       (close-conn! conn)
+                       (ci/clear! conn-init)))
+                   (ci/open-once! conn-init #(open-conn! this)))
+               conn)))))))
 
   (transact! [this tx-data]
     ;; Heal-once on a dead conn (closed env / closed channel), then retry.
     ;; Any other failure — schema, corruption, domain — surfaces unchanged.
-    (let [conn (kg/ensure-conn! this)]
-      (try
-        (dtlv/transact! conn tx-data)
-        (catch Throwable e
-          (if (or (rescue false (dtlv/closed? conn))
-                  (rec/dead-conn-throwable? e))
-            (do (log/warn "Datalevin transact! hit a dead conn — healing and retrying once"
-                          {:path db-path :error (ex-message e)})
-                (dtlv/transact! (kg/reset-conn! this) tx-data))
-            (throw e))))))
+    (platform/call
+     (fn []
+       (let [conn (kg/ensure-conn! this)]
+         (try
+           (dtlv/transact! conn tx-data)
+           (catch Throwable e
+             (if (or (rescue false (dtlv/closed? conn))
+                     (rec/dead-conn-throwable? e))
+               (do (log/warn "Datalevin transact! hit a dead conn — healing and retrying once"
+                             {:path db-path :error (ex-message e)})
+                   (dtlv/transact! (kg/reset-conn! this) tx-data))
+               (throw e))))))))
 
+  ;; A query can write: datalevin's planner samples an attribute it has no
+  ;; statistics for and transacts the sample on the thread that called q.
   (query [this q]
-    (dtlv/q q (dtlv/db (kg/ensure-conn! this))))
+    (platform/call #(dtlv/q q (dtlv/db (kg/ensure-conn! this)))))
 
   (query [this q inputs]
-    (apply dtlv/q q (dtlv/db (kg/ensure-conn! this)) inputs))
+    (platform/call #(apply dtlv/q q (dtlv/db (kg/ensure-conn! this)) inputs)))
 
   (entity [this eid]
     (dtlv/entity (dtlv/db (kg/ensure-conn! this)) eid))
@@ -218,17 +232,21 @@
 
   (reset-conn! [this]
     ;; NON-DESTRUCTIVE — close and reopen the SAME on-disk DB.
-    (log/info "Reopening Datalevin KG store (non-destructive)" {:path db-path})
-    (when-let [c (ci/snapshot conn-init)]
-      (close-conn! c))
-    (ci/clear! conn-init)
-    (kg/ensure-conn! this))
+    (platform/call
+     (fn []
+       (log/info "Reopening Datalevin KG store (non-destructive)" {:path db-path})
+       (when-let [c (ci/snapshot conn-init)]
+         (close-conn! c))
+       (ci/clear! conn-init)
+       (kg/ensure-conn! this))))
 
   (close! [_this]
-    (when-let [c (ci/snapshot conn-init)]
-      (log/info "Closing Datalevin KG store" {:path db-path})
-      (close-conn! c)
-      (ci/clear! conn-init)))
+    (platform/call
+     (fn []
+       (when-let [c (ci/snapshot conn-init)]
+         (log/info "Closing Datalevin KG store" {:path db-path})
+         (close-conn! c)
+         (ci/clear! conn-init)))))
 
   kg/IPersistentKGStore
 
@@ -245,7 +263,7 @@
                 :db-path db-path
                 :stacktrace (mapv str (.getStackTrace (Throwable.)))})
     (when-let [c (ci/snapshot conn-init)]
-      (close-conn! c))
+      (platform/call #(close-conn! c)))
     (let [dir (io/file db-path)]
       (when (.exists dir)
         (doseq [f (reverse (file-seq dir))]

@@ -14,7 +14,8 @@
      (audit conn)      => {attr {:max-len n :values n :unique u :over-limit? b}}
      (violations conn) => the sub-map whose :over-limit? is true
      (value-safe? s)   => whether one value can be matched by value"
-  (:require [datalevin.core :as dl]))
+  (:require [datalevin.core :as dl]
+            [hive-datalevin.kg.platform-thread :as platform]))
 
 ;; =============================================================================
 ;; Limits
@@ -53,10 +54,12 @@
   "Longest value and value count for one attribute. Returns nil when the
    attribute has no datoms."
   [db attr]
-  (when-let [r (dl/q '[:find (max ?len) (count ?v) .
-                       :in $ ?a
-                       :where [_ ?a ?v] [(count ?v) ?len]]
-                     db attr)]
+  ;; A query can write: datalevin's planner stores the samples it takes.
+  (when-let [r (platform/call
+                #(dl/q '[:find (max ?len) (count ?v) .
+                         :in $ ?a
+                         :where [_ ?a ?v] [(count ?v) ?len]]
+                       db attr))]
     (let [[max-len values] r]
       (when max-len
         {:max-len max-len :values values}))))
