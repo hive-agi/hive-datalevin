@@ -10,7 +10,8 @@
             [datalevin.db :as dtlv-db]
             [datalevin.interface :as dtlv-i]
             [clojure.java.io :as io]
-            [taoensso.timbre :as log])
+            [taoensso.timbre :as log]
+            [hive-datalevin.kg.map-size :as map-size])
   (:import [datalevin.db DB]))
 ;; SPDX-License-Identifier: MIT
 
@@ -99,6 +100,10 @@
    Factored from ensure-conn! so liveness recovery can rebuild the conn
    through the same recovery-policy path.
 
+   The conn is opened with a map of `map-size/open-size-mib` and its map is
+   pinned before anyone can read through it: growing the map of an open store
+   kills the JVM when a thread is reading (see `hive-datalevin.kg.map-size`).
+
    `conn-opts` is forwarded verbatim to `datalevin.core/get-conn` after the
    host-level keys (`:cache-limit`), so a caller can set any datalevin db
    option (`:background-sampling?`, `:kv-opts`, ...) without this namespace
@@ -109,7 +114,8 @@
    open before the db-path is touched; `:opener` (`(fn [db-path schema opts])`,
    default `datalevin.core/get-conn`) performs the open."
   [{:keys [db-path base-schema extra-schema value-type-map
-           recovery-policy cache-limit conn-opts shutting-down? opener]}]
+           recovery-policy cache-limit conn-opts shutting-down? opener]
+    :as   store}]
   (refuse-open-during-shutdown! shutting-down? db-path)
   (log/info "Initializing Datalevin KG store"
             {:path db-path
@@ -122,15 +128,21 @@
                         base)
         conn-opts*    (cond-> (or conn-opts {})
                         (some? cache-limit) (assoc :cache-limit cache-limit))
-        open          (or opener dtlv/get-conn)]
+        open          (or opener dtlv/get-conn)
+        map-size-mib  (map-size/open-size-mib store)]
     (log/debug "Datalevin schema translated"
                {:attributes (count merged-schema)
                 :extra-attributes (when extra-schema (count extra-schema))
                 :cache-limit cache-limit
+                :map-size-mib map-size-mib
                 :conn-opts conn-opts*})
-    (rec/heal-and-open!
-     {:policy recovery-policy :db-path db-path}
-     #(open db-path merged-schema conn-opts*))))
+    (doto (rec/heal-and-open!
+           {:policy recovery-policy :db-path db-path}
+           (fn []
+             (map-size/open-with-size
+              map-size-mib
+              #(open db-path merged-schema conn-opts*))))
+      (map-size/pin! db-path))))
 
 (defn- close-conn!
   "Close datalevin `conn`, then drop the store's entry from datalevin.db's
@@ -254,6 +266,10 @@
                       `default-value-type-map`)
      :cache-limit     bounds the Datalog index-cache LRU forwarded to get-conn;
                       nil leaves upstream behaviour untouched
+     :map-size-mib    smallest LMDB map to open with, in MiB (default
+                      `map-size/default-map-size-mib`). Address space, not disk
+                      or memory. The map never grows while the store is open: a
+                      write that does not fit throws `:err :storage/map-full`
      :conn-opts       map forwarded verbatim to `datalevin.core/get-conn`
                       (e.g. {:background-sampling? false}); :cache-limit
                       above is layered on top of it
@@ -263,12 +279,14 @@
      :shutting-down?  optional 0-arg port; when it answers true, ensure-conn!
                       refuses to open (default `recovery/jvm-shutting-down?`)
      :opener          optional open port `(fn [db-path schema conn-opts])`
-                      (default `datalevin.core/get-conn`)
+                      (default `datalevin.core/get-conn`); it must open on the
+                      calling thread for the map size to reach datalevin
 
    Config/schema resolution is the host's responsibility — this fn does not read
    env or config.edn. Returns nil on construction failure (rescue-wrapped)."
   [& [{:keys [db-path base-schema extra-schema value-type-map
-              recovery-policy cache-limit conn-opts shutting-down? opener]}]]
+              recovery-policy cache-limit conn-opts shutting-down? opener
+              map-size-mib]}]]
   (rescue nil
           (do
             (log/info "Creating Datalevin graph store"
@@ -285,5 +303,6 @@
                                           :recovery-policy recovery-policy
                                           :cache-limit     cache-limit
                                           :conn-opts       conn-opts}
+                                   map-size-mib   (assoc :map-size-mib map-size-mib)
                                    shutting-down? (assoc :shutting-down? shutting-down?)
                                    opener         (assoc :opener opener))))))
