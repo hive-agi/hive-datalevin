@@ -98,8 +98,9 @@
     (log/error "Datalevin map is full, write refused"
                {:path db-path :map-size-mib size})
     (throw (ex-info (str "Datalevin map is full at " size " MiB: write refused, "
-                         "the map is not grown while the store is open. Open the "
-                         "store again to get a larger one (see :map-size-mib).")
+                         "the map is not grown while the store is open. Before "
+                         "reset-conn! or reopening, stop all readers and writers "
+                         "and wait for them to finish (see :map-size-mib).")
                     {:err :storage/map-full
                      :db-path db-path
                      :map-size-mib size
@@ -113,12 +114,13 @@
   "`grow` that refuses for a pinned env. Other envs (datalevin's temporary spill
    stores, stores opened by someone else) keep upstream behaviour."
   [grow]
-  (with-meta
-    (fn [env]
-      (if-let [db-path (.get pinned env)]
-        (refuse-growth! env db-path)
-        (grow env)))
-    {::guard true}))
+  (let [^Map pins pinned]
+    (with-meta
+      (fn [env]
+        (if-let [db-path (.get pins env)]
+          (refuse-growth! env db-path)
+          (grow env)))
+      {::guard pins})))
 
 (defn install-guard!
   "Intercept datalevin's map growth; idempotent, and effective again after a
@@ -131,7 +133,8 @@
         (or (nil? grow) (Boolean/getBoolean "clojure.compiler.direct-linking"))
         false
 
-        (::guard (meta @grow)) true
+        ;; Each namespace generation protects the stores in its own registry.
+        (identical? pinned (::guard (meta @grow))) true
 
         :else (do (alter-var-root grow guarded) true)))))
 

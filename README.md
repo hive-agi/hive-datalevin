@@ -47,10 +47,22 @@ This store therefore never changes its map while it is open:
 
 - It opens with a map of 100 GiB (`:map-size-mib`), or twice the file if that is
   more. This is address space: the file still grows only with its data.
-- A write that does not fit is refused with `:err :storage/map-full`. Reads go
-  on. `reset-conn!` opens the store again with a larger map.
+  If the process cannot reserve that much address space, lower `:map-size-mib`
+  or raise the process limit. Allow for all stores open at once.
+- A write that does not fit is refused with `:err :storage/map-full`. Reads
+  can continue until you are ready to reopen.
+- With the write-ahead log (WAL) enabled, `:error :txlog/write-committed`
+  means the batch is durable and the next open can apply it. Do not resend
+  it. `transact!` never retries a `:committed` or `:indeterminate` outcome.
 - With the `:writemap` env flag LMDB extends the file to the size of the map, so
   such a store is sized only when `:map-size-mib` is given.
+
+**Before calling `reset-conn!` or closing the store, stop all readers and
+writers and wait for them to finish.** This includes users of snapshots,
+cursors and lazy results. Closing the map under a reader can crash the JVM.
+`reset-conn!` waits for `transact!` on the same store, not for readers or
+other handles. It reopens the store using the sizing rule above. Resume work
+with fresh handles only after the open succeeds.
 
 Stores opened directly through `datalevin.core` are not covered.
 

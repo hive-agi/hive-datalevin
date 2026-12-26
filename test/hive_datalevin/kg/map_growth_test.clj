@@ -85,6 +85,58 @@
 (defn- count-edges [s]
   (kg/query s '[:find (count ?e) . :where [?e :kg-edge/id _]]))
 
+(deftest reset-waits-for-the-transaction-result
+  (with-tmp [dir]
+    (let [s         (store/create-store {:db-path (str dir "/db")})
+          write!    d/transact!
+          committed (promise)
+          release   (promise)
+          started   (promise)
+          failure   (ex-info "report unavailable" {})]
+      (try
+        (kg/ensure-conn! s)
+        (with-redefs [d/transact!
+                      (fn [conn tx]
+                        (let [report (write! conn tx)]
+                          (if (realized? committed)
+                            report
+                            (do (deliver committed true)
+                                (deref release 30000 nil)
+                                (throw failure)))))]
+          (let [writer (future (try (kg/transact! s [{:kg-edge/id "one"}])
+                                    (catch Throwable t t)))]
+            (is (true? (deref committed 30000 false)))
+            (let [resetter (future (deliver started true) (kg/reset-conn! s))]
+              (try
+                (is (true? (deref started 30000 false)))
+                (is (= ::waiting (deref resetter 500 ::waiting)))
+                (finally (deliver release true)))
+              (is (identical? failure (deref writer 30000 ::timeout)))
+              (is (not= ::timeout (deref resetter 30000 ::timeout))))))
+        (is (= 1 (count-edges s)) "one entity without a unique identity")
+        (finally (kg/close! s))))))
+
+(deftest transaction-outcomes-take-precedence-over-a-closed-channel
+  (doseq [outcome [:committed :indeterminate :not-committed]]
+    (testing (name outcome)
+      (with-tmp [dir]
+        (let [s       (store/create-store {:db-path (str dir "/db")})
+              calls   (atom 0)
+              cause   (ex-info "WAL result" {:outcome outcome}
+                               (java.nio.channels.ClosedChannelException.))
+              failure (Exception. "write failed" cause)]
+          (try
+            (let [conn (kg/ensure-conn! s)
+                  result (with-redefs [d/transact! (fn [_ _] (if (= 1 (swap! calls inc))
+                                                               (throw failure) :ok))]
+                           (try (kg/transact! s []) (catch Throwable t t)))]
+              (if (= outcome :not-committed)
+                (is (= [:ok 2] [result @calls]))
+                (do (is (identical? failure result))
+                    (is (= 1 @calls))
+                    (is (identical? conn (kg/ensure-conn! s))))))
+            (finally (kg/close! s))))))))
+
 (defn- map-mib [s] (child/conn-map-mib (kg/ensure-conn! s)))
 
 (defn- fill!
@@ -96,6 +148,27 @@
       [i t]
       (if (< i 20000) (recur (+ i n)) [i nil]))))
 
+(deftest a-fresh-pin-registry-guards-its-own-stores
+  (let [grow (resolve 'datalevin.binding.cpp/up-db-size)
+        pins (java.util.Collections/synchronizedMap (java.util.WeakHashMap.))]
+    (is (map-size/install-guard!))
+    ;; Model a new namespace's defonce while Datalevin retains the installed guard.
+    (with-redefs-fn {#'map-size/pinned pins grow @grow}
+      (fn []
+        (is (map-size/install-guard!))
+        (let [guard @grow]
+          (is (identical? pins (::map-size/guard (meta guard))))
+          (is (map-size/install-guard!))
+          (is (identical? guard @grow)))
+        (with-tmp [dir]
+          (let [s (store/create-store {:db-path (str dir "/db") :base-schema child/schema
+                                       :map-size-mib 5})]
+            (try
+              (let [[_ t] (fill! s 50)]
+                (is (= :storage/map-full (:err (ex-data t))))
+                (is (= 5 (map-mib s))))
+              (finally (kg/close! s)))))))))
+
 (deftest reopening-a-full-store-makes-room
   (with-tmp [dir]
     (let [s (store/create-store {:db-path (str dir "/db") :base-schema child/schema
@@ -104,6 +177,7 @@
         (let [[n t] (fill! s 50)]
           (is (= {:err :storage/map-full :map-size-mib 8 :retryable? false}
                  (dissoc (ex-data t) :db-path)))
+          (is (str/includes? (ex-message t) "stop all readers and writers"))
           (is (= n (count-edges s)))
           (is (= 8 (map-mib s)))
           (kg/reset-conn! s)
@@ -171,3 +245,14 @@
       (testing "a bad size is refused"
         (is (thrown? clojure.lang.ExceptionInfo (size {:map-size-mib 0})))
         (is (thrown? clojure.lang.ExceptionInfo (size {:map-size-mib "big"})))))))
+
+(deftest an-address-space-refusal-names-the-size-option
+  (with-tmp [dir]
+    (let [cause (Exception. "Cannot allocate memory")
+          s (store/create-store {:db-path (str dir "/db")
+                                 :opener (fn [& _] (throw (Exception. "open" cause)))})
+          t (try (kg/ensure-conn! s) (catch Exception e e))]
+      (is (= :storage/open-aborted (:err (ex-data t))))
+      (is (false? (:retryable? (ex-data t))))
+      (is (identical? cause (ex-cause (ex-cause t))))
+      (is (str/includes? (ex-message t) ":map-size-mib")))))
