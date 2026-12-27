@@ -10,6 +10,10 @@
         ;; hive-dsl — Result/rescue DSL.
         io.github.hive-agi/hive-dsl {:mvn/version "0.8.4"}
 
+        ;; malli: function schemas in hive-datalevin.kg.recovery, in the version
+        ;; hive-spi brings.
+        metosin/malli {:mvn/version "0.20.3"}
+
         com.taoensso/timbre {:mvn/version "6.8.0"}}
 
  :aliases
