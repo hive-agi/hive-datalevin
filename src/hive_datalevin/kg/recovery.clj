@@ -6,7 +6,8 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [hive-dsl.result :refer [rescue]]
-            [taoensso.timbre :as log]))
+            [taoensso.timbre :as log]
+            [malli.core :as m]))
 ;; SPDX-License-Identifier: MIT
 
 ;; -----------------------------------------------------------------------------
@@ -79,17 +80,19 @@
         (and t (.getCause t))                  (recur (.getCause t))
         :else                                  :unknown))))
 
-(defn classify-open-failure
-  "Classify a Throwable raised by an LMDB-level open. Returns one of
-   `:wal-corrupt`, `:lock-contention`, `:version-mismatch`, `:unknown`.
-   Walks the cause chain so a wrapping exception still classifies correctly.
+(defn- address-space-failure? [ex]
+  (boolean
+   (some #(match-any? (ex-message %) ["Cannot allocate memory" "ENOMEM"])
+         (take-while some? (iterate ex-cause ex)))))
 
-   A failure raised before the store file is read (JVM shutdown refusing
-   datalevin's shutdown hook: `Shutdown in progress`) classifies
-   `:not-corruption`, ahead of every other class: it says nothing about the
-   store's content and must never feed a recovery rung."
+(m/=> address-space-failure? [:=> [:cat [:maybe [:fn #(instance? Throwable %)]]] :boolean])
+
+(defn classify-open-failure
+  "Classify an LMDB open failure across the cause chain. JVM shutdown and
+   address-space failures are :not-corruption and take precedence over
+   :wal-corrupt, :lock-contention, :version-mismatch and :unknown."
   [^Throwable ex]
-  (if (not-corruption-failure? ex)
+  (if (or (not-corruption-failure? ex) (address-space-failure? ex))
     :not-corruption
     (classify-store-failure ex)))
 
@@ -102,6 +105,15 @@
    "Database is closed"
    "env is closed"
    "closed"])
+
+(defn unsafe-to-replay?
+  "Any WAL outcome that allows a commit rules out a retry, even on a dead conn."
+  [ex]
+  (boolean
+   (some #(#{:committed :indeterminate} (:outcome (ex-data %)))
+         (take-while some? (iterate ex-cause ex)))))
+
+(m/=> unsafe-to-replay? [:=> [:cat [:fn #(instance? Throwable %)]] :boolean])
 
 (defn dead-conn-throwable?
   "True when `ex` indicates the operation ran against a closed conn/env —
@@ -446,7 +458,10 @@
                                      classification)
                       (refuse-recovery strategy classification db-path ex))
                 :retry  (recur (inc attempt) ex)
-                :abort  (throw (ex-info "Datalevin open failed and policy aborted retry"
+                :abort  (throw (ex-info (if (address-space-failure? ex)
+                                          (str "Datalevin open failed: cannot allocate memory. "
+                                               "Check address space or lower :map-size-mib.")
+                                          "Datalevin open failed and policy aborted retry")
                                         {:db-path db-path
                                          :classification classification
                                          :strategy strategy

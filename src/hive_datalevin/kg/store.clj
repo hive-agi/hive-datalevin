@@ -190,20 +190,22 @@
                conn)))))))
 
   (transact! [this tx-data]
-    ;; Heal-once on a dead conn (closed env / closed channel), then retry.
-    ;; Any other failure — schema, corruption, domain — surfaces unchanged.
+    ;; Hold the store monitor through the result and any retry. The platform
+    ;; thread can reenter it in reset-conn! without handing off the write.
     (platform/call
      (fn []
-       (let [conn (kg/ensure-conn! this)]
-         (try
-           (dtlv/transact! conn tx-data)
-           (catch Throwable e
-             (if (or (rescue false (dtlv/closed? conn))
-                     (rec/dead-conn-throwable? e))
-               (do (log/warn "Datalevin transact! hit a dead conn — healing and retrying once"
-                             {:path db-path :error (ex-message e)})
-                   (dtlv/transact! (kg/reset-conn! this) tx-data))
-               (throw e))))))))
+       (locking conn-init
+         (let [conn (kg/ensure-conn! this)]
+           (try
+             (dtlv/transact! conn tx-data)
+             (catch Throwable e
+               (if (and (not (rec/unsafe-to-replay? e))
+                        (or (rescue false (dtlv/closed? conn))
+                            (rec/dead-conn-throwable? e)))
+                 (do (log/warn "Datalevin transact! hit a dead conn — healing and retrying once"
+                               {:path db-path :error (ex-message e)})
+                     (dtlv/transact! (kg/reset-conn! this) tx-data))
+                 (throw e)))))))))
 
   ;; A query can write: datalevin's planner samples an attribute it has no
   ;; statistics for and transacts the sample on the thread that called q.
@@ -231,22 +233,24 @@
     (dtlv/db (kg/ensure-conn! this)))
 
   (reset-conn! [this]
-    ;; NON-DESTRUCTIVE — close and reopen the SAME on-disk DB.
+    ;; Callers must drain readers, including cursors and snapshots, first.
     (platform/call
      (fn []
-       (log/info "Reopening Datalevin KG store (non-destructive)" {:path db-path})
-       (when-let [c (ci/snapshot conn-init)]
-         (close-conn! c))
-       (ci/clear! conn-init)
-       (kg/ensure-conn! this))))
+       (locking conn-init
+         (log/info "Reopening Datalevin KG store (non-destructive)" {:path db-path})
+         (when-let [c (ci/snapshot conn-init)]
+           (close-conn! c))
+         (ci/clear! conn-init)
+         (kg/ensure-conn! this)))))
 
   (close! [_this]
     (platform/call
      (fn []
-       (when-let [c (ci/snapshot conn-init)]
-         (log/info "Closing Datalevin KG store" {:path db-path})
-         (close-conn! c)
-         (ci/clear! conn-init)))))
+       (locking conn-init
+         (when-let [c (ci/snapshot conn-init)]
+           (log/info "Closing Datalevin KG store" {:path db-path})
+           (close-conn! c)
+           (ci/clear! conn-init))))))
 
   kg/IPersistentKGStore
 
