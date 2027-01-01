@@ -1,7 +1,3 @@
-;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
-;;
-;; SPDX-License-Identifier: AGPL-3.0-or-later
-
 (ns hive-datalevin.kg.longkey
   "LMDB key-size audit for a Datalevin store.
 
@@ -16,6 +12,7 @@
      (value-safe? s)   => whether one value can be matched by value"
   (:require [datalevin.core :as dl]
             [hive-datalevin.kg.platform-thread :as platform]))
+;; SPDX-License-Identifier: MIT
 
 ;; =============================================================================
 ;; Limits
